@@ -10,6 +10,18 @@ const keyOf = (row, col) => `${row}-${col}`;
 const inside = (row, col) => row >= 0 && row < SIZE && col >= 0 && col < SIZE;
 const directions = [[-1, -1], [-1, 1], [1, -1], [1, 1]];
 const positionName = (row, col) => `${String.fromCharCode(65 + col)}${SIZE - row}`;
+const emptyOpponentProfile = { version: 2, games: 0, losses: 0, draws: 0, moves: 0, captures: 0, promotions: 0, trainingLevel: 0 };
+
+function loadOpponentProfile() {
+  try {
+    const stored = window.localStorage.getItem('shashka-think-opponent-profile');
+    const parsed = stored ? JSON.parse(stored) : null;
+    // Old xotira g‘alabalarni ham yozgan bo‘lishi mumkin — yangi rejim noldan boshlanadi.
+    return parsed?.version === emptyOpponentProfile.version ? { ...emptyOpponentProfile, ...parsed } : emptyOpponentProfile;
+  } catch {
+    return emptyOpponentProfile;
+  }
+}
 
 function makeBoard() {
   const board = Array.from({ length: SIZE }, () => Array(SIZE).fill(null));
@@ -24,6 +36,14 @@ function makeBoard() {
 
 function cloneBoard(board) {
   return board.map((row) => row.map((piece) => (piece ? { ...piece } : null)));
+}
+
+function positionSignature(board, side) {
+  let signature = side === WHITE ? 'w|' : 'b|';
+  for (const row of board) {
+    for (const piece of row) signature += !piece ? '.' : piece.color === WHITE ? (piece.king ? 'W' : 'w') : (piece.king ? 'B' : 'b');
+  }
+  return signature;
 }
 
 function movesForPiece(board, row, col, capturesOnly = false) {
@@ -78,29 +98,6 @@ function movesForPiece(board, row, col, capturesOnly = false) {
   return moves;
 }
 
-// Xalqaro shashka qoidasi: urish imkoni bo‘lsa, eng ko‘p dona olinadigan yo‘l majburiy.
-// Bu funksiya bitta dona shu yerdan boshlab nechta donani ketma-ket ola olishini topadi.
-function maxCapturesFrom(board, color, row, col) {
-  const captures = movesForPiece(board, row, col, true);
-  if (!captures.length) return 0;
-  return Math.max(...captures.map((move) => {
-    const result = applyRawMove(board, { ...move, from: [row, col] });
-    return move.captures.length + maxCapturesFrom(result.board, color, move.to[0], move.to[1]);
-  }));
-}
-
-function longestCaptureMoves(board, color, captures) {
-  const scored = captures.map((move) => {
-    const result = applyRawMove(board, move);
-    return {
-      move,
-      total: move.captures.length + maxCapturesFrom(result.board, color, move.to[0], move.to[1]),
-    };
-  });
-  const maximum = Math.max(...scored.map((item) => item.total));
-  return scored.filter((item) => item.total === maximum).map((item) => item.move);
-}
-
 function legalMoves(board, color, onlyFrom = null) {
   const pieces = [];
   for (let row = 0; row < SIZE; row += 1) {
@@ -108,8 +105,9 @@ function legalMoves(board, color, onlyFrom = null) {
       if (board[row][col]?.color === color && (!onlyFrom || (row === onlyFrom[0] && col === onlyFrom[1]))) pieces.push([row, col]);
     }
   }
+  // Urish majburiy, ammo 1 yoki 3 donalik turli yo‘llardan istalganini tanlash mumkin.
   const captures = pieces.flatMap(([row, col]) => movesForPiece(board, row, col, true).map((move) => ({ ...move, from: [row, col] })));
-  if (captures.length) return longestCaptureMoves(board, color, captures);
+  if (captures.length) return captures;
   if (onlyFrom) return [];
   return pieces.flatMap(([row, col]) => movesForPiece(board, row, col).map((move) => ({ ...move, from: [row, col] })));
 }
@@ -145,23 +143,27 @@ function turnOptions(board, color, onlyFrom = null) {
     });
   }
 
+  // Urish zanjirini istalgan qadamda tugatish mumkin: 1 ta ham, 3 ta ham qonuniy.
   const expandCaptures = (currentBoard, currentSquare, steps, promoted) => {
     const nextCaptures = legalMoves(currentBoard, color, currentSquare);
-    if (!nextCaptures.length) return [{
-      steps,
-      board: currentBoard,
-      captures: steps.reduce((total, step) => total + step.captures.length, 0),
-      promoted,
-    }];
+    if (!nextCaptures.length) return [];
     return nextCaptures.flatMap((move) => {
       const result = applyRawMove(currentBoard, move);
-      return expandCaptures(result.board, move.to, [...steps, move], promoted || result.promoted);
+      const nextSteps = [...steps, move];
+      const stopHere = {
+        steps: nextSteps,
+        board: result.board,
+        captures: nextSteps.reduce((total, step) => total + step.captures.length, 0),
+        promoted: promoted || result.promoted,
+      };
+      return [stopHere, ...expandCaptures(result.board, move.to, nextSteps, promoted || result.promoted)];
     });
   };
 
   return firstMoves.flatMap((move) => {
     const result = applyRawMove(board, move);
-    return expandCaptures(result.board, move.to, [move], result.promoted);
+    const firstOption = { steps: [move], board: result.board, captures: move.captures.length, promoted: result.promoted };
+    return [firstOption, ...expandCaptures(result.board, move.to, [move], result.promoted)];
   });
 }
 
@@ -307,7 +309,19 @@ function App() {
   const [autoThinkSide, setAutoThinkSide] = useState(null);
   const [thinkTrace, setThinkTrace] = useState(null);
   const [thinkQueue, setThinkQueue] = useState([]);
+  const [thinkStats, setThinkStats] = useState(null);
+  const [ponderBusy, setPonderBusy] = useState(false);
+  const [opponentProfile, setOpponentProfile] = useState(loadOpponentProfile);
+  const [matchWatch, setMatchWatch] = useState({ moves: 0, captures: 0, promotions: 0, longestCapture: 0 });
+  const [positionCounts, setPositionCounts] = useState(() => {
+    const opening = makeBoard();
+    return { [positionSignature(opening, WHITE)]: 1 };
+  });
+  const [quietKingPlies, setQuietKingPlies] = useState(0);
   const thinkRequest = useRef(0);
+  const thinkWorker = useRef(null);
+  const ponderWorker = useRef(null);
+  const ponderPlan = useRef(null);
 
   const allMoves = useMemo(() => legalMoves(board, turn, chainFrom), [board, turn, chainFrom]);
   const selectedMoves = useMemo(() => {
@@ -316,17 +330,44 @@ function App() {
   }, [allMoves, selected]);
   const forcedCapture = allMoves.some((move) => move.captures.length > 0);
   const thinkFirstStep = thinkPlan?.action.steps[0];
+  const engineStyle = useMemo(() => ({
+    antiCombo: Math.min(4, 1 + opponentProfile.trainingLevel + (opponentProfile.captures > opponentProfile.moves / 3 ? 1 : 0)),
+    promotionDefense: Math.min(4, 2 + opponentProfile.trainingLevel + (opponentProfile.promotions ? 1 : 0)),
+    kingDefense: Math.min(4, 1 + Math.floor(opponentProfile.losses / 2) + (opponentProfile.promotions > 1 ? 1 : 0)),
+  }), [opponentProfile]);
+  const observerLabel = matchWatch.promotions
+    ? 'DAMKA OVCHISI'
+    : matchWatch.longestCapture >= 3
+      ? 'KOMBO OVCHISI'
+      : matchWatch.captures > matchWatch.moves / 3
+        ? 'AGRESSIV URUVCHI'
+        : 'POZITSION O‘YINCHI';
+
+  function timeForThink(side, moves) {
+    const hasCapture = moves.some((move) => move.captures.length);
+    if (hasCapture && moves.length === 1) return 0;
+    // Oddiy yurishlar tez, kombinatsiya va endshpilda chuqurroq tahlil qilinadi.
+    const base = hasCapture ? 5200 : countPieces(board, WHITE) + countPieces(board, BLACK) <= 12 ? 4400 : 2900;
+    return Math.round(Math.max(900, Math.min(6000, base)));
+  }
 
   const status = winner
-    ? `${winner === WHITE ? 'Oq' : 'Qora'} g‘olib!`
+    ? winner === 'draw'
+      ? 'Durang — tahlil saqlandi.'
+      : `${winner === WHITE ? 'Oq' : 'Qora'} g‘olib!`
     : chainFrom
-      ? 'Urishni davom ettiring — shu dona yana ura oladi.'
+      ? 'Urishni davom ettiring yoki xohlasangiz shu yerda tugating.'
       : forcedCapture
-        ? 'Eng ko‘p donani urish majburiy.'
+        ? 'Urish majburiy — istalgan qonuniy urish yo‘lini tanlang.'
         : `${turn === WHITE ? 'Oq' : 'Qora'} donalar yuradi.`;
 
   function restart() {
     thinkRequest.current += 1;
+    thinkWorker.current?.terminate();
+    thinkWorker.current = null;
+    ponderWorker.current?.terminate();
+    ponderWorker.current = null;
+    ponderPlan.current = null;
     setBoard(makeBoard());
     setTurn(WHITE);
     setSelected(null);
@@ -339,10 +380,21 @@ function App() {
     setAutoThinkSide(null);
     setThinkTrace(null);
     setThinkQueue([]);
+    setThinkStats(null);
+    setPonderBusy(false);
+    setMatchWatch({ moves: 0, captures: 0, promotions: 0, longestCapture: 0 });
+    const opening = makeBoard();
+    setPositionCounts({ [positionSignature(opening, WHITE)]: 1 });
+    setQuietKingPlies(0);
   }
 
   function undoMove() {
     thinkRequest.current += 1;
+    thinkWorker.current?.terminate();
+    thinkWorker.current = null;
+    ponderWorker.current?.terminate();
+    ponderWorker.current = null;
+    ponderPlan.current = null;
     const previous = history.at(-1);
     if (!previous) return;
     setBoard(previous.board);
@@ -356,33 +408,141 @@ function App() {
     setThinkBusy(false);
     setThinkTrace(null);
     setThinkQueue([]);
+    setThinkStats(null);
+    setPonderBusy(false);
+    setPositionCounts(previous.positionCounts || { [positionSignature(previous.board, previous.turn)]: 1 });
+    setQuietKingPlies(previous.quietKingPlies || 0);
+  }
+
+  function declareDraw() {
+    if (winner) return;
+    thinkRequest.current += 1;
+    thinkWorker.current?.terminate();
+    ponderWorker.current?.terminate();
+    thinkWorker.current = null;
+    ponderWorker.current = null;
+    setThinkBusy(false);
+    setPonderBusy(false);
+    setThinkQueue([]);
+    setWinner('draw');
+  }
+
+  function sameBoard(left, right) {
+    return left.every((row, rowIndex) => row.every((piece, colIndex) => {
+      const otherPiece = right[rowIndex][colIndex];
+      return piece?.color === otherPiece?.color && piece?.king === otherPiece?.king;
+    }));
+  }
+
+  function boardAfterSteps(source, steps) {
+    return steps.reduce((position, step) => applyRawMove(position, step).board, cloneBoard(source));
+  }
+
+  function usePonderedReply() {
+    const plan = ponderPlan.current;
+    ponderPlan.current = null;
+    if (!plan?.reply?.steps?.[0]) return false;
+    const expected = boardAfterSteps(plan.base, plan.action.steps);
+    if (!sameBoard(expected, board)) return false;
+    setThinkStats({ depth: plan.depth, nodes: plan.nodes });
+    setThinkQueue(plan.reply.steps.slice(1));
+    makeMove(plan.reply.steps[0], true, plan.reply.steps.length === 1);
+    return true;
+  }
+
+  function startPonder() {
+    if (winner || thinkBusy || ponderBusy || ponderWorker.current || ponderPlan.current || autoThinkSide === turn) return;
+    const base = cloneBoard(board);
+    const worker = new Worker(new URL('./thinkWorker.js', import.meta.url), { type: 'module' });
+    ponderWorker.current = worker;
+    setPonderBusy(true);
+    worker.onmessage = ({ data }) => {
+      if (ponderWorker.current === worker) ponderWorker.current = null;
+      worker.terminate();
+      setPonderBusy(false);
+      if (data.plan?.reply?.steps?.[0]) {
+        ponderPlan.current = {
+          base,
+          action: data.plan.action,
+          reply: data.plan.reply,
+          depth: data.plan.depth,
+          nodes: data.plan.nodes,
+        };
+      }
+    };
+    worker.onerror = () => {
+      if (ponderWorker.current === worker) ponderWorker.current = null;
+      worker.terminate();
+      setPonderBusy(false);
+    };
+    worker.postMessage({ board: base, color: turn, onlyFrom: chainFrom, timeLimitMs: 6000, style: engineStyle });
   }
 
   function startThinkTurn() {
     if (winner || thinkBusy || turn !== autoThinkSide) return;
+    ponderWorker.current?.terminate();
+    ponderWorker.current = null;
+    setPonderBusy(false);
+    if (usePonderedReply()) return;
+    const forcedMoves = legalMoves(board, turn, chainFrom);
+    const soleCaptureResult = forcedMoves.length === 1 && forcedMoves[0].captures.length
+      ? applyRawMove(board, forcedMoves[0]).board
+      : null;
+    const canContinueSoleCapture = soleCaptureResult
+      && legalMoves(soleCaptureResult, turn, forcedMoves[0].to).some((move) => move.captures.length);
+    // Faqat rostdan ham bitta yakuniy urish bo‘lsa darhol yuradi.
+    if (forcedMoves.length === 1 && forcedMoves[0].captures.length && !canContinueSoleCapture) {
+      setThinkStats({ depth: 0, nodes: 0 });
+      makeMove(forcedMoves[0], true, true);
+      return;
+    }
     setSelected(null);
     setThinkBusy(true);
     const requestId = thinkRequest.current + 1;
     thinkRequest.current = requestId;
-    window.setTimeout(() => {
-      const plan = findThinkPlan(board, turn, chainFrom);
-      if (thinkRequest.current === requestId) {
-        setThinkBusy(false);
-        if (plan?.action.steps[0]) {
-          // Bir urish zanjiri oldindan to‘liq topilgan: keyingi qadamlar navbat bilan o‘ynaladi.
-          setThinkQueue(plan.action.steps.slice(1));
-          makeMove(plan.action.steps[0], true);
-        }
+    thinkWorker.current?.terminate();
+    const worker = new Worker(new URL('./thinkWorker.js', import.meta.url), { type: 'module' });
+    thinkWorker.current = worker;
+    worker.onmessage = ({ data }) => {
+      if (thinkWorker.current === worker) thinkWorker.current = null;
+      worker.terminate();
+      if (thinkRequest.current !== requestId) return;
+      setThinkBusy(false);
+      setThinkStats(data.plan ? { depth: data.plan.depth, nodes: data.plan.nodes } : null);
+      if (data.plan?.action.steps[0]) {
+        // Bir urish zanjiri oldindan to‘liq topilgan: keyingi qadamlar navbat bilan o‘ynaladi.
+        setThinkQueue(data.plan.action.steps.slice(1));
+        makeMove(data.plan.action.steps[0], true, data.plan.action.steps.length === 1);
       }
-    }, 20);
+    };
+    worker.onerror = () => {
+      if (thinkWorker.current === worker) thinkWorker.current = null;
+      worker.terminate();
+      if (thinkRequest.current === requestId) setThinkBusy(false);
+    };
+    worker.postMessage({
+      requestId,
+      board,
+      color: turn,
+      onlyFrom: chainFrom,
+      timeLimitMs: timeForThink(turn, forcedMoves),
+      style: engineStyle,
+    });
   }
 
   function activateThink() {
     if (autoThinkSide) {
       thinkRequest.current += 1;
+      thinkWorker.current?.terminate();
+      thinkWorker.current = null;
+      ponderWorker.current?.terminate();
+      ponderWorker.current = null;
+      ponderPlan.current = null;
       setAutoThinkSide(null);
       setThinkBusy(false);
       setThinkQueue([]);
+      setThinkStats(null);
+      setPonderBusy(false);
       return;
     }
     if (!thinkBusy) setAutoThinkSide(turn);
@@ -403,12 +563,45 @@ function App() {
       const timer = window.setTimeout(() => {
         setThinkQueue((queue) => queue.slice(1));
         makeMove(nextStep, true);
-      }, 430);
+      }, 160);
       return () => window.clearTimeout(timer);
     }
     startThinkTurn();
     return undefined;
   }, [autoThinkSide, board, chainFrom, thinkBusy, thinkQueue, turn, winner]);
+
+  useEffect(() => {
+    if (autoThinkSide && autoThinkSide !== turn && !winner && !thinkBusy && !thinkQueue.length) startPonder();
+  }, [autoThinkSide, board, chainFrom, ponderBusy, thinkBusy, thinkQueue, turn, winner]);
+
+  useEffect(() => () => {
+    thinkWorker.current?.terminate();
+    ponderWorker.current?.terminate();
+  }, []);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem('shashka-think-opponent-profile', JSON.stringify(opponentProfile));
+    } catch { /* local xotira ishlamasa o‘yin davom etadi */ }
+  }, [opponentProfile]);
+
+  useEffect(() => {
+    if (!winner || !autoThinkSide) return;
+    // Faqat yutqazish yoki durangdagi ma’lumot yodda qoladi. G‘alaba — unutildi.
+    if (winner === autoThinkSide) return;
+    const wasDraw = winner === 'draw';
+    setOpponentProfile((profile) => ({
+      ...profile,
+      games: profile.games + 1,
+      losses: profile.losses + (wasDraw ? 0 : 1),
+      draws: profile.draws + (wasDraw ? 1 : 0),
+      moves: profile.moves + matchWatch.moves,
+      captures: profile.captures + matchWatch.captures,
+      promotions: profile.promotions + matchWatch.promotions,
+      // Har noxush natija keyingi o‘yin anti-kombinatsiya darajasini oshiradi.
+      trainingLevel: Math.min(4, profile.trainingLevel + 1),
+    }));
+  }, [winner, autoThinkSide]);
 
   function chooseSquare(row, col) {
     if (winner || thinkBusy || autoThinkSide === turn) return;
@@ -440,7 +633,17 @@ function App() {
     if (!chainFrom) setSelected(null);
   }
 
-  function makeMove(move, fromThink = false) {
+  function finishCapture() {
+    if (!chainFrom || winner) return;
+    const nextTurn = opponent(turn);
+    if (!legalMoves(board, nextTurn).length) setWinner(turn);
+    else setTurn(nextTurn);
+    setSelected(null);
+    setChainFrom(null);
+    setThinkQueue([]);
+  }
+
+  function makeMove(move, fromThink = false, finishAfterCapture = false) {
     thinkRequest.current += 1;
     setThinkPlan(null);
     setThinkBusy(false);
@@ -453,6 +656,8 @@ function App() {
       chainFrom,
       captured: { ...captured },
       winner,
+      positionCounts: { ...positionCounts },
+      quietKingPlies,
     }]);
     const next = cloneBoard(board);
     const [fromRow, fromCol] = move.from;
@@ -467,6 +672,15 @@ function App() {
       !piece.king
       && ((piece.color === WHITE && toRow === 0) || (piece.color === BLACK && toRow === SIZE - 1))
     ) piece.king = true;
+    const promoted = !board[fromRow][fromCol].king && piece.king;
+    if (autoThinkSide && turn !== autoThinkSide) {
+      setMatchWatch((watch) => ({
+        moves: watch.moves + 1,
+        captures: watch.captures + move.captures.length,
+        promotions: watch.promotions + (promoted ? 1 : 0),
+        longestCapture: Math.max(watch.longestCapture, move.captures.length),
+      }));
+    }
     const took = move.captures.length > 0;
     const nextCaptured = took
       ? { ...captured, [turn]: captured[turn] + move.captures.length }
@@ -483,7 +697,7 @@ function App() {
 
     if (took) {
       const followUps = legalMoves(next, turn, [toRow, toCol]);
-      if (followUps.length) {
+      if (followUps.length && !finishAfterCapture) {
         setSelected([toRow, toCol]);
         setChainFrom([toRow, toCol]);
         return;
@@ -491,7 +705,14 @@ function App() {
     }
 
     const nextTurn = opponent(turn);
-    if (!legalMoves(next, nextTurn).length) setWinner(turn);
+    const nextQuietKingPlies = !took && board[fromRow][fromCol].king ? quietKingPlies + 1 : 0;
+    const nextSignature = positionSignature(next, nextTurn);
+    const nextPositionCount = (positionCounts[nextSignature] || 0) + 1;
+    setQuietKingPlies(nextQuietKingPlies);
+    setPositionCounts((counts) => ({ ...counts, [nextSignature]: nextPositionCount }));
+    // 3 marta takrorlangan holat yoki 30 ta faqat damka yurishi — durang holati.
+    if (nextPositionCount >= 3 || nextQuietKingPlies >= 30) setWinner('draw');
+    else if (!legalMoves(next, nextTurn).length) setWinner(turn);
     else setTurn(nextTurn);
     setSelected(null);
     setChainFrom(null);
@@ -508,6 +729,7 @@ function App() {
           <div className="action-group">
             <button className="tool-button" onClick={undoMove} disabled={!history.length} title="Oxirgi yurishni qaytarish"><span>↶</span> Ortga</button>
             <button className="tool-button" onClick={() => setRotated((value) => !value)} title="Taxtani 180° aylantirish"><span>⟳</span> Aylantirish</button>
+            <button className="tool-button draw-button" onClick={declareDraw} disabled={Boolean(winner)} title="Partiyani durang deb yakunlash"><span>½</span> Durang</button>
             <button className="restart" onClick={restart}><span>↻</span> Qayta boshlash</button>
           </div>
         </header>
@@ -529,7 +751,7 @@ function App() {
         <button className={`think-button ${thinkPlan ? 'is-thinking' : ''} ${autoThinkSide ? 'is-thinking' : ''} ${thinkBusy ? 'is-calculating' : ''}`} onClick={activateThink} disabled={Boolean(winner) || thinkBusy}>
           <span className="think-mark">✦</span>
           <b>THINK MAX</b>
-          <span className="think-state">{thinkBusy ? 'RAQIBNING JAVOBINI HISOBLAYAPTI' : autoThinkSide ? `AUTO ${autoThinkSide === WHITE ? 'OQ' : 'QORA'} • TO‘XTATISH` : 'YOQISH: AVTO ENG KUCHLI YURISH'}</span>
+          <span className="think-state">{thinkBusy ? 'DEEP QIDIRUV' : ponderBusy ? 'RAQIBNING YURISHINI OLDINDAN O‘QIYAPTI' : autoThinkSide ? `AUTO ${autoThinkSide === WHITE ? 'OQ' : 'QORA'}${thinkStats?.depth ? ` • D${thinkStats.depth}` : ''} • TO‘XTATISH` : 'YOQISH: AVTO ENG KUCHLI YURISH'}</span>
           <i>{thinkBusy ? '…' : autoThinkSide ? '×' : '›'}</i>
         </button>
 
@@ -570,9 +792,36 @@ function App() {
           <p>{status}</p>
         </div>
 
+        {chainFrom && !winner && (
+          <div className="capture-choice">
+            <span>⤢</span>
+            <p><b>Urish zanjiri</b> Davom ettirish shart emas — 1 dona urib ham yurishni yakunlashingiz mumkin.</p>
+            <button onClick={finishCapture}>Urishni tugatish</button>
+          </div>
+        )}
+
+        <section className={`observer ${winner ? 'complete' : ''}`} aria-label="Think kuzatuvchisi">
+          <div className="observer-mark">◉</div>
+          <div className="observer-copy">
+            <div className="observer-head"><b>KUZATUVCHI</b><span>{observerLabel}</span></div>
+            {winner && autoThinkSide ? (
+              <p>{winner === autoThinkSide
+                ? 'G‘alaba xotiraga yozilmadi — Think keyingi safar yangi raqibdek o‘ynaydi.'
+                : winner === 'draw'
+                  ? `Durang tahlilga qo‘shildi: keyingi o‘yinda anti-kombinatsiya darajasi ${Math.min(4, opponentProfile.trainingLevel + 1)}/4 bo‘ladi.`
+                  : `Mag‘lubiyat tahlilga qo‘shildi: keyingi o‘yinda anti-kombinatsiya darajasi ${Math.min(4, opponentProfile.trainingLevel + 1)}/4 bo‘ladi.`}</p>
+            ) : autoThinkSide ? (
+              <p>Raqib: {matchWatch.moves} yurish • {matchWatch.captures} urish • {matchWatch.promotions} damka. Think zaif tomonlarni qidirib, navbatdagi javobini oldindan tayyorlayapti.</p>
+            ) : (
+              <p>THINK MAX’ni yoqing — Kuzatuvchi raqibning kombolari, damkaga yo‘li va hujum uslubini yozib boradi.</p>
+            )}
+          </div>
+          <div className="observer-level"><small>O‘RGANISH</small><b>{opponentProfile.trainingLevel}/4</b></div>
+        </section>
+
         <aside className="rules">
           <div><span>↗</span><p><b>Oddiy yurish</b> dona oldinga bir katak yuradi.</p></div>
-          <div><span>⤢</span><p><b>Orqaga + maksimal</b> dona ikki tomonga uradi; eng uzun yo‘l majburiy.</p></div>
+          <div><span>⤢</span><p><b>Orqaga urish</b> dona ikki tomonga uradi; urish yo‘lini siz tanlaysiz.</p></div>
           <div><span>♛</span><p><b>Uzoq damka</b> damka istalgan masofaga yuradi va ketma-ket uradi.</p></div>
         </aside>
       </section>
