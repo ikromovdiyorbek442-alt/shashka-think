@@ -128,8 +128,14 @@ function turnOptions(board, side, onlyFrom = null) {
     if (sameSide(board[square], side) && (onlyFrom == null || square === onlyFrom)) pieces.push(square);
   }
   const captures = pieces.flatMap((square) => capturePaths(board, side, square, [], false));
-  // Maksimal urish qoidasini qo‘llamaymiz: 1 talik ham, 3 talik ham to‘liq tanlov.
-  if (captures.length) return captures;
+  if (captures.length) {
+    // Oddiy donada qisqa yoki uzun urish tanlanadi. Damkada esa 2+ zanjir
+    // topilsa, Think faqat eng uzun damka zanjirini qonuniy deb oladi.
+    const kingChains = captures.filter((option) => isKing(board[option.steps[0].from]));
+    const maximumKingCapture = kingChains.length ? Math.max(...kingChains.map((option) => option.captures)) : 0;
+    if (maximumKingCapture >= 2) return kingChains.filter((option) => option.captures === maximumKingCapture);
+    return captures;
+  }
   if (onlyFrom != null) return [];
   return pieces.flatMap((from) => movesFor(board, from, side).map((move) => {
     const result = apply(board, move);
@@ -148,6 +154,9 @@ function evaluate(board, root, style = {}) {
   const antiCombo = Math.min(4, style.antiCombo || 0);
   const promotionDefense = Math.min(4, style.promotionDefense || 0);
   const kingDefense = Math.min(4, style.kingDefense || 0);
+  const leftLaneDefense = Math.min(4, style.leftLaneDefense || 0);
+  const rightLaneDefense = Math.min(4, style.rightLaneDefense || 0);
+  const advanceDefense = Math.min(4, style.advanceDefense || 0);
   for (let square = 0; square < 64; square += 1) {
     const piece = board[square];
     if (!piece) continue;
@@ -165,6 +174,10 @@ function evaluate(board, root, style = {}) {
     if (!ours && !isKing(piece) && progress >= 4) score -= promotionDefense * (progress - 3) * 8;
     if (!ours && isKing(piece)) score -= kingDefense * 12;
     if (!ours && !isKing(piece) && progress >= 3) score -= antiCombo * 4;
+    // Oldingi durang/mag‘lubiyatdan aniqlangan hujum yo‘lagiga aniq himoya.
+    if (!ours && col <= 2 && progress >= 2) score -= leftLaneDefense * (progress + 1) * 3;
+    if (!ours && col >= 5 && progress >= 2) score -= rightLaneDefense * (progress + 1) * 3;
+    if (!ours && !isKing(piece) && progress >= 3) score -= advanceDefense * (progress - 2) * 4;
   }
   return score;
 }
@@ -177,6 +190,61 @@ function boardKey(board, side, depth, qDepth) {
 
 function moveKey(option) {
   return option.steps.map((move) => `${move.from}.${move.to}`).join('/');
+}
+
+function sameFirstStep(step, record) {
+  return step
+    && step.from[0] === record.from[0]
+    && step.from[1] === record.from[1]
+    && step.to[0] === record.to[0]
+    && step.to[1] === record.to[1];
+}
+
+/** Post-game review. Runs only after a draw/loss and never changes live play. */
+export function reviewRecordedGame(records, thinkSide, style = {}) {
+  const ownMoves = records
+    .filter((record) => record.side === thinkSide && !record.continuation && record.before && record.after)
+    .slice(-8)
+    .reverse();
+  const issues = [];
+
+  for (const record of ownMoves) {
+    const opponentOptions = turnOptions(pack(record.after), other(thinkSide));
+    const biggestReply = opponentOptions.length ? Math.max(...opponentOptions.map((option) => option.captures)) : 0;
+    if (biggestReply >= 2) {
+      issues.push({
+        ply: record.ply,
+        kind: 'combo',
+        severity: biggestReply * 100,
+        message: `${biggestReply} donalik raqib kombosiga yo‘l ochildi`,
+        actual: record,
+      });
+    }
+
+    const recommendation = findThinkPlan(record.before, thinkSide, null, 320, style);
+    if (recommendation?.action?.steps[0] && !sameFirstStep(recommendation.action.steps[0], record)) {
+      issues.push({
+        ply: record.ply,
+        kind: 'engine',
+        severity: 20 + Math.min(80, Math.abs(recommendation.score || 0)),
+        message: 'Think kuchliroq alternativ yurishni topdi',
+        actual: record,
+        best: recommendation.action.steps[0],
+        depth: recommendation.depth,
+      });
+    }
+  }
+  return issues
+    .sort((left, right) => right.severity - left.severity)
+    .slice(0, 3)
+    .map((issue) => ({
+      ply: issue.ply,
+      kind: issue.kind,
+      message: issue.message,
+      actual: { from: issue.actual.from, to: issue.actual.to },
+      best: issue.best || null,
+      depth: issue.depth || null,
+    }));
 }
 
 export function findThinkPlan(inputBoard, color, onlyFrom = null, requestedTimeMs = 6000, style = {}) {

@@ -10,7 +10,10 @@ const keyOf = (row, col) => `${row}-${col}`;
 const inside = (row, col) => row >= 0 && row < SIZE && col >= 0 && col < SIZE;
 const directions = [[-1, -1], [-1, 1], [1, -1], [1, 1]];
 const positionName = (row, col) => `${String.fromCharCode(65 + col)}${SIZE - row}`;
-const emptyOpponentProfile = { version: 2, games: 0, losses: 0, draws: 0, moves: 0, captures: 0, promotions: 0, trainingLevel: 0 };
+const emptyOpponentProfile = {
+  version: 2, games: 0, losses: 0, draws: 0, moves: 0, captures: 0, promotions: 0,
+  leftLane: 0, rightLane: 0, advances: 0, trainingLevel: 0,
+};
 
 function loadOpponentProfile() {
   try {
@@ -20,6 +23,23 @@ function loadOpponentProfile() {
     return parsed?.version === emptyOpponentProfile.version ? { ...emptyOpponentProfile, ...parsed } : emptyOpponentProfile;
   } catch {
     return emptyOpponentProfile;
+  }
+}
+
+function loadLastAnalysis() {
+  try {
+    return JSON.parse(window.localStorage.getItem('shashka-think-last-analysis') || 'null');
+  } catch {
+    return null;
+  }
+}
+
+function loadAnalysisArchive() {
+  try {
+    const archive = JSON.parse(window.localStorage.getItem('shashka-think-analysis-archive') || '[]');
+    return Array.isArray(archive) ? archive : [];
+  } catch {
+    return [];
   }
 }
 
@@ -107,9 +127,41 @@ function legalMoves(board, color, onlyFrom = null) {
   }
   // Urish majburiy, ammo 1 yoki 3 donalik turli yo‘llardan istalganini tanlash mumkin.
   const captures = pieces.flatMap(([row, col]) => movesForPiece(board, row, col, true).map((move) => ({ ...move, from: [row, col] })));
-  if (captures.length) return captures;
+  if (captures.length) {
+    // Damka uchun alohida qoida: 2+ donalik zanjir mavjud bo‘lsa, qisqa urish tanlanmaydi.
+    const kingSequences = kingCaptureSequences(board, color, onlyFrom);
+    const maximumKingCapture = kingSequences.length ? Math.max(...kingSequences.map((sequence) => sequence.steps.length)) : 0;
+    if (maximumKingCapture >= 2) {
+      const allowedFirstSteps = new Map();
+      for (const sequence of kingSequences.filter((sequence) => sequence.steps.length === maximumKingCapture)) {
+        const first = sequence.steps[0];
+        allowedFirstSteps.set(`${first.from.join(',')}-${first.to.join(',')}`, first);
+      }
+      return [...allowedFirstSteps.values()];
+    }
+    return captures;
+  }
   if (onlyFrom) return [];
   return pieces.flatMap(([row, col]) => movesForPiece(board, row, col).map((move) => ({ ...move, from: [row, col] })));
+}
+
+function kingCaptureSequences(board, color, onlyFrom = null) {
+  const kings = [];
+  for (let row = 0; row < SIZE; row += 1) {
+    for (let col = 0; col < SIZE; col += 1) {
+      if (board[row][col]?.color === color && board[row][col].king && (!onlyFrom || (row === onlyFrom[0] && col === onlyFrom[1]))) kings.push([row, col]);
+    }
+  }
+  const explore = (position, row, col, steps) => {
+    const captures = movesForPiece(position, row, col, true);
+    if (!captures.length) return steps.length ? [{ steps }] : [];
+    return captures.flatMap((move) => {
+      const fullMove = { ...move, from: [row, col] };
+      const result = applyRawMove(position, fullMove);
+      return explore(result.board, move.to[0], move.to[1], [...steps, fullMove]);
+    });
+  };
+  return kings.flatMap(([row, col]) => explore(board, row, col, []));
 }
 
 function countPieces(board, color) {
@@ -300,6 +352,7 @@ function App() {
   const [turn, setTurn] = useState(WHITE);
   const [selected, setSelected] = useState(null);
   const [chainFrom, setChainFrom] = useState(null);
+  const [chainMustContinue, setChainMustContinue] = useState(false);
   const [captured, setCaptured] = useState({ white: 0, black: 0 });
   const [winner, setWinner] = useState(null);
   const [history, setHistory] = useState([]);
@@ -312,7 +365,14 @@ function App() {
   const [thinkStats, setThinkStats] = useState(null);
   const [ponderBusy, setPonderBusy] = useState(false);
   const [opponentProfile, setOpponentProfile] = useState(loadOpponentProfile);
-  const [matchWatch, setMatchWatch] = useState({ moves: 0, captures: 0, promotions: 0, longestCapture: 0 });
+  const [matchWatch, setMatchWatch] = useState({
+    moves: 0, captures: 0, promotions: 0, longestCapture: 0, leftLane: 0, rightLane: 0, advances: 0,
+  });
+  const [lastLesson, setLastLesson] = useState(null);
+  const [gameMoves, setGameMoves] = useState([]);
+  const [lastAnalysis, setLastAnalysis] = useState(loadLastAnalysis);
+  const [showLastAnalysis, setShowLastAnalysis] = useState(false);
+  const [reviewBusy, setReviewBusy] = useState(false);
   const [positionCounts, setPositionCounts] = useState(() => {
     const opening = makeBoard();
     return { [positionSignature(opening, WHITE)]: 1 };
@@ -322,6 +382,8 @@ function App() {
   const thinkWorker = useRef(null);
   const ponderWorker = useRef(null);
   const ponderPlan = useRef(null);
+  const outcomeSaved = useRef(false);
+  const reviewWorker = useRef(null);
 
   const allMoves = useMemo(() => legalMoves(board, turn, chainFrom), [board, turn, chainFrom]);
   const selectedMoves = useMemo(() => {
@@ -334,6 +396,9 @@ function App() {
     antiCombo: Math.min(4, 1 + opponentProfile.trainingLevel + (opponentProfile.captures > opponentProfile.moves / 3 ? 1 : 0)),
     promotionDefense: Math.min(4, 2 + opponentProfile.trainingLevel + (opponentProfile.promotions ? 1 : 0)),
     kingDefense: Math.min(4, 1 + Math.floor(opponentProfile.losses / 2) + (opponentProfile.promotions > 1 ? 1 : 0)),
+    leftLaneDefense: Math.min(4, Math.floor(opponentProfile.leftLane / 2)),
+    rightLaneDefense: Math.min(4, Math.floor(opponentProfile.rightLane / 2)),
+    advanceDefense: Math.min(4, Math.floor(opponentProfile.advances / 3)),
   }), [opponentProfile]);
   const observerLabel = matchWatch.promotions
     ? 'DAMKA OVCHISI'
@@ -342,6 +407,7 @@ function App() {
       : matchWatch.captures > matchWatch.moves / 3
         ? 'AGRESSIV URUVCHI'
         : 'POZITSION O‘YINCHI';
+  const laneName = matchWatch.leftLane > matchWatch.rightLane ? 'chap qanot' : matchWatch.rightLane > matchWatch.leftLane ? 'o‘ng qanot' : 'markaz';
 
   function timeForThink(side, moves) {
     const hasCapture = moves.some((move) => move.captures.length);
@@ -362,6 +428,8 @@ function App() {
         : `${turn === WHITE ? 'Oq' : 'Qora'} donalar yuradi.`;
 
   function restart() {
+    if (winner && !outcomeSaved.current) recordOutcome(winner);
+    outcomeSaved.current = false;
     thinkRequest.current += 1;
     thinkWorker.current?.terminate();
     thinkWorker.current = null;
@@ -372,6 +440,7 @@ function App() {
     setTurn(WHITE);
     setSelected(null);
     setChainFrom(null);
+    setChainMustContinue(false);
     setCaptured({ white: 0, black: 0 });
     setWinner(null);
     setHistory([]);
@@ -382,7 +451,10 @@ function App() {
     setThinkQueue([]);
     setThinkStats(null);
     setPonderBusy(false);
-    setMatchWatch({ moves: 0, captures: 0, promotions: 0, longestCapture: 0 });
+    setMatchWatch({ moves: 0, captures: 0, promotions: 0, longestCapture: 0, leftLane: 0, rightLane: 0, advances: 0 });
+    setLastLesson(null);
+    setGameMoves([]);
+    setShowLastAnalysis(false);
     const opening = makeBoard();
     setPositionCounts({ [positionSignature(opening, WHITE)]: 1 });
     setQuietKingPlies(0);
@@ -401,6 +473,7 @@ function App() {
     setTurn(previous.turn);
     setSelected(previous.selected);
     setChainFrom(previous.chainFrom);
+    setChainMustContinue(previous.chainMustContinue || false);
     setCaptured(previous.captured);
     setWinner(previous.winner);
     setHistory((items) => items.slice(0, -1));
@@ -412,6 +485,7 @@ function App() {
     setPonderBusy(false);
     setPositionCounts(previous.positionCounts || { [positionSignature(previous.board, previous.turn)]: 1 });
     setQuietKingPlies(previous.quietKingPlies || 0);
+    setGameMoves(previous.gameMoves || []);
   }
 
   function declareDraw() {
@@ -424,6 +498,7 @@ function App() {
     setThinkBusy(false);
     setPonderBusy(false);
     setThinkQueue([]);
+    recordOutcome('draw');
     setWinner('draw');
   }
 
@@ -577,6 +652,7 @@ function App() {
   useEffect(() => () => {
     thinkWorker.current?.terminate();
     ponderWorker.current?.terminate();
+    reviewWorker.current?.terminate();
   }, []);
 
   useEffect(() => {
@@ -585,23 +661,75 @@ function App() {
     } catch { /* local xotira ishlamasa o‘yin davom etadi */ }
   }, [opponentProfile]);
 
-  useEffect(() => {
-    if (!winner || !autoThinkSide) return;
+  function recordOutcome(result, moves = gameMoves, watch = matchWatch) {
+    if (outcomeSaved.current || result === autoThinkSide) return;
+    outcomeSaved.current = true;
     // Faqat yutqazish yoki durangdagi ma’lumot yodda qoladi. G‘alaba — unutildi.
-    if (winner === autoThinkSide) return;
-    const wasDraw = winner === 'draw';
-    setOpponentProfile((profile) => ({
+    const wasDraw = result === 'draw';
+    const learnedLane = watch.leftLane > watch.rightLane ? 'chap qanot' : watch.rightLane > watch.leftLane ? 'o‘ng qanot' : 'markaz';
+    const lesson = wasDraw
+      ? `Durang sababi tahlil qilindi: raqib ${learnedLane} orqali xavf tug‘dirdi. Keyingi o‘yinda shu yo‘l oldindan yopiladi.`
+      : watch.promotions
+        ? `Asosiy xato: raqib damkaga chiqdi. Keyingi o‘yinda ${learnedLane}dagi damka yo‘li keskin to‘siladi.`
+        : watch.longestCapture >= 2
+          ? `Asosiy xato: ${watch.longestCapture} donalik raqib kombosi o‘tkazib yuborildi. Think anti-kombinatsiya himoyasini oshirdi.`
+          : `Raqib ${learnedLane}dan pozitsion bosim qildi. Think shu bosimga qarshi himoya rejasini saqladi.`;
+    setLastLesson(lesson);
+    const analysis = {
+      result,
+      thinkSide: autoThinkSide,
+      lesson,
+      watch,
+      moves,
+      savedAt: new Date().toLocaleString('uz-UZ'),
+      review: [],
+    };
+    setLastAnalysis(analysis);
+    try {
+      window.localStorage.setItem('shashka-think-last-analysis', JSON.stringify(analysis));
+      window.localStorage.setItem('shashka-think-analysis-archive', JSON.stringify([analysis, ...loadAnalysisArchive()].slice(0, 8)));
+    } catch { /* xotira ishlamasa tahlil faqat shu sahifada qoladi */ }
+    if (autoThinkSide) setOpponentProfile((profile) => ({
       ...profile,
       games: profile.games + 1,
       losses: profile.losses + (wasDraw ? 0 : 1),
       draws: profile.draws + (wasDraw ? 1 : 0),
-      moves: profile.moves + matchWatch.moves,
-      captures: profile.captures + matchWatch.captures,
-      promotions: profile.promotions + matchWatch.promotions,
+      moves: profile.moves + watch.moves,
+      captures: profile.captures + watch.captures,
+      promotions: profile.promotions + watch.promotions,
+      leftLane: profile.leftLane + watch.leftLane,
+      rightLane: profile.rightLane + watch.rightLane,
+      advances: profile.advances + watch.advances,
       // Har noxush natija keyingi o‘yin anti-kombinatsiya darajasini oshiradi.
       trainingLevel: Math.min(4, profile.trainingLevel + 1),
     }));
-  }, [winner, autoThinkSide]);
+    if (autoThinkSide) startPostGameReview(analysis);
+  }
+
+  function startPostGameReview(analysis) {
+    reviewWorker.current?.terminate();
+    const worker = new Worker(new URL('./thinkWorker.js', import.meta.url), { type: 'module' });
+    reviewWorker.current = worker;
+    setReviewBusy(true);
+    worker.onmessage = ({ data }) => {
+      if (reviewWorker.current === worker) reviewWorker.current = null;
+      worker.terminate();
+      setReviewBusy(false);
+      const reviewed = { ...analysis, review: data.review || [] };
+      setLastAnalysis(reviewed);
+      try {
+        window.localStorage.setItem('shashka-think-last-analysis', JSON.stringify(reviewed));
+        const archive = loadAnalysisArchive();
+        window.localStorage.setItem('shashka-think-analysis-archive', JSON.stringify([reviewed, ...archive.filter((item) => item.savedAt !== analysis.savedAt)].slice(0, 8)));
+      } catch { /* xotira ishlamasa ekrandagi tahlil qoladi */ }
+    };
+    worker.onerror = () => {
+      if (reviewWorker.current === worker) reviewWorker.current = null;
+      worker.terminate();
+      setReviewBusy(false);
+    };
+    worker.postMessage({ type: 'review', records: analysis.moves, thinkSide: analysis.thinkSide, style: engineStyle });
+  }
 
   function chooseSquare(row, col) {
     if (winner || thinkBusy || autoThinkSide === turn) return;
@@ -634,12 +762,16 @@ function App() {
   }
 
   function finishCapture() {
-    if (!chainFrom || winner) return;
+    if (!chainFrom || winner || chainMustContinue) return;
     const nextTurn = opponent(turn);
-    if (!legalMoves(board, nextTurn).length) setWinner(turn);
+    if (!legalMoves(board, nextTurn).length) {
+      recordOutcome(turn);
+      setWinner(turn);
+    }
     else setTurn(nextTurn);
     setSelected(null);
     setChainFrom(null);
+    setChainMustContinue(false);
     setThinkQueue([]);
   }
 
@@ -654,10 +786,12 @@ function App() {
       turn,
       selected,
       chainFrom,
+      chainMustContinue,
       captured: { ...captured },
       winner,
       positionCounts: { ...positionCounts },
       quietKingPlies,
+      gameMoves: [...gameMoves],
     }]);
     const next = cloneBoard(board);
     const [fromRow, fromCol] = move.from;
@@ -672,14 +806,33 @@ function App() {
       !piece.king
       && ((piece.color === WHITE && toRow === 0) || (piece.color === BLACK && toRow === SIZE - 1))
     ) piece.king = true;
+    const nextGameMoves = [...gameMoves, {
+      ply: gameMoves.length + 1,
+      side: turn,
+      from: [fromRow, fromCol],
+      to: [toRow, toCol],
+      captures: move.captures.length,
+      king: piece.king,
+      continuation: Boolean(chainFrom),
+      before: cloneBoard(board),
+      after: cloneBoard(next),
+    }];
+    setGameMoves(nextGameMoves);
     const promoted = !board[fromRow][fromCol].king && piece.king;
+    let nextWatch = matchWatch;
     if (autoThinkSide && turn !== autoThinkSide) {
-      setMatchWatch((watch) => ({
-        moves: watch.moves + 1,
-        captures: watch.captures + move.captures.length,
-        promotions: watch.promotions + (promoted ? 1 : 0),
-        longestCapture: Math.max(watch.longestCapture, move.captures.length),
-      }));
+      const previousRow = fromRow;
+      const forwardProgress = board[fromRow][fromCol].color === WHITE ? previousRow - toRow : toRow - previousRow;
+      nextWatch = {
+        moves: matchWatch.moves + 1,
+        captures: matchWatch.captures + move.captures.length,
+        promotions: matchWatch.promotions + (promoted ? 1 : 0),
+        longestCapture: Math.max(matchWatch.longestCapture, move.captures.length),
+        leftLane: matchWatch.leftLane + (toCol <= 2 ? 1 : 0),
+        rightLane: matchWatch.rightLane + (toCol >= 5 ? 1 : 0),
+        advances: matchWatch.advances + (forwardProgress > 0 ? 1 : 0),
+      };
+      setMatchWatch(nextWatch);
     }
     const took = move.captures.length > 0;
     const nextCaptured = took
@@ -689,6 +842,7 @@ function App() {
     setCaptured(nextCaptured);
 
     if (countPieces(next, opponent(turn)) === 0) {
+      recordOutcome(turn, nextGameMoves, nextWatch);
       setWinner(turn);
       setSelected(null);
       setChainFrom(null);
@@ -697,9 +851,11 @@ function App() {
 
     if (took) {
       const followUps = legalMoves(next, turn, [toRow, toCol]);
-      if (followUps.length && !finishAfterCapture) {
+      const kingMustContinue = piece.king && followUps.length > 0;
+      if (followUps.length && (kingMustContinue || !finishAfterCapture)) {
         setSelected([toRow, toCol]);
         setChainFrom([toRow, toCol]);
+        setChainMustContinue(kingMustContinue);
         return;
       }
     }
@@ -711,11 +867,17 @@ function App() {
     setQuietKingPlies(nextQuietKingPlies);
     setPositionCounts((counts) => ({ ...counts, [nextSignature]: nextPositionCount }));
     // 3 marta takrorlangan holat yoki 30 ta faqat damka yurishi — durang holati.
-    if (nextPositionCount >= 3 || nextQuietKingPlies >= 30) setWinner('draw');
-    else if (!legalMoves(next, nextTurn).length) setWinner(turn);
+    if (nextPositionCount >= 3 || nextQuietKingPlies >= 30) {
+      recordOutcome('draw', nextGameMoves, nextWatch);
+      setWinner('draw');
+    } else if (!legalMoves(next, nextTurn).length) {
+      recordOutcome(turn, nextGameMoves, nextWatch);
+      setWinner(turn);
+    }
     else setTurn(nextTurn);
     setSelected(null);
     setChainFrom(null);
+    setChainMustContinue(false);
   }
 
   return (
@@ -729,6 +891,7 @@ function App() {
           <div className="action-group">
             <button className="tool-button" onClick={undoMove} disabled={!history.length} title="Oxirgi yurishni qaytarish"><span>↶</span> Ortga</button>
             <button className="tool-button" onClick={() => setRotated((value) => !value)} title="Taxtani 180° aylantirish"><span>⟳</span> Aylantirish</button>
+            <button className="tool-button" onClick={() => setShowLastAnalysis((value) => !value)} disabled={!lastAnalysis} title="Oxirgi mag‘lubiyat yoki durang tahlili"><span>◉</span> Tahlil</button>
             <button className="tool-button draw-button" onClick={declareDraw} disabled={Boolean(winner)} title="Partiyani durang deb yakunlash"><span>½</span> Durang</button>
             <button className="restart" onClick={restart}><span>↻</span> Qayta boshlash</button>
           </div>
@@ -795,8 +958,8 @@ function App() {
         {chainFrom && !winner && (
           <div className="capture-choice">
             <span>⤢</span>
-            <p><b>Urish zanjiri</b> Davom ettirish shart emas — 1 dona urib ham yurishni yakunlashingiz mumkin.</p>
-            <button onClick={finishCapture}>Urishni tugatish</button>
+            <p><b>{chainMustContinue ? 'Damka zanjiri majburiy' : 'Urish zanjiri'}</b> {chainMustContinue ? 'Damka 2+ dona uradigan yo‘lga kirgan — zanjir tugaguncha davom etadi.' : 'Davom ettirish shart emas — 1 dona urib ham yurishni yakunlashingiz mumkin.'}</p>
+            {!chainMustContinue && <button onClick={finishCapture}>Urishni tugatish</button>}
           </div>
         )}
 
@@ -807,17 +970,35 @@ function App() {
             {winner && autoThinkSide ? (
               <p>{winner === autoThinkSide
                 ? 'G‘alaba xotiraga yozilmadi — Think keyingi safar yangi raqibdek o‘ynaydi.'
-                : winner === 'draw'
-                  ? `Durang tahlilga qo‘shildi: keyingi o‘yinda anti-kombinatsiya darajasi ${Math.min(4, opponentProfile.trainingLevel + 1)}/4 bo‘ladi.`
-                  : `Mag‘lubiyat tahlilga qo‘shildi: keyingi o‘yinda anti-kombinatsiya darajasi ${Math.min(4, opponentProfile.trainingLevel + 1)}/4 bo‘ladi.`}</p>
+                : lastLesson || 'Tahlil tayyorlanmoqda...'}</p>
             ) : autoThinkSide ? (
-              <p>Raqib: {matchWatch.moves} yurish • {matchWatch.captures} urish • {matchWatch.promotions} damka. Think zaif tomonlarni qidirib, navbatdagi javobini oldindan tayyorlayapti.</p>
+              <p>Raqib: {matchWatch.moves} yurish • {matchWatch.captures} urish • {matchWatch.promotions} damka • hujum: {laneName}. Think zaif tomonlarni qidirib, navbatdagi javobini oldindan tayyorlayapti.</p>
             ) : (
               <p>THINK MAX’ni yoqing — Kuzatuvchi raqibning kombolari, damkaga yo‘li va hujum uslubini yozib boradi.</p>
             )}
           </div>
           <div className="observer-level"><small>O‘RGANISH</small><b>{opponentProfile.trainingLevel}/4</b></div>
         </section>
+
+        {showLastAnalysis && lastAnalysis && (
+          <section className="last-analysis">
+            <div><b>OXIRGI TAHLIL</b><small>{lastAnalysis.savedAt} • {lastAnalysis.result === 'draw' ? 'Durang' : 'Mag‘lubiyat'}</small></div>
+            <p>{lastAnalysis.lesson}</p>
+            {reviewBusy && <p className="review-wait">Think o‘yin tugagan holatlarni tahlil qilyapti…</p>}
+            {!!lastAnalysis.review?.length && (
+              <div className="critical-errors">
+                <b>TOPILGAN XATOLAR</b>
+                {lastAnalysis.review.map((issue, index) => (
+                  <p key={`${issue.ply}-${index}`}>#{issue.ply}: {issue.message}. {issue.best && <>Think: {positionName(issue.best.from[0], issue.best.from[1])} → {positionName(issue.best.to[0], issue.best.to[1])}.</>}</p>
+                ))}
+              </div>
+            )}
+            <b className="full-game-label">TO‘LIQ O‘YIN — {lastAnalysis.moves.length} YURISH</b>
+            <ol>{lastAnalysis.moves.map((move, index) => (
+              <li key={`${move.side}-${index}`}>{move.side === WHITE ? 'Oq' : 'Qora'}: {positionName(move.from[0], move.from[1])} → {positionName(move.to[0], move.to[1])}{move.captures ? ` ×${move.captures}` : ''}{move.king ? ' ♛' : ''}</li>
+            ))}</ol>
+          </section>
+        )}
 
         <aside className="rules">
           <div><span>↗</span><p><b>Oddiy yurish</b> dona oldinga bir katak yuradi.</p></div>
